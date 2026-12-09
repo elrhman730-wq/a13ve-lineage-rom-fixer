@@ -1,6 +1,11 @@
 name: Diagnose LineageOS for A13VE Binary C
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/diagnose-binary-c.yml"
   workflow_dispatch:
     inputs:
       firmware_download_url:
@@ -42,9 +47,9 @@ jobs:
 
       - name: Inspect ROM package
         env:
-          SUPER_SIZE: ${{ inputs.super_size_bytes }}
+          SUPER_SIZE: ${{ inputs.super_size_bytes || '6417285120' }}
           SAMFW_PAGE: https://www.samfw.com/firmware/SM-A137F/EGY/A137FXXSCEZB1
-          FIRMWARE_URL: ${{ inputs.firmware_download_url }}
+          FIRMWARE_URL: ${{ inputs.firmware_download_url || '' }}
         run: |
           python3 - <<'PY'
           import os, re, json, zipfile, hashlib, urllib.request
