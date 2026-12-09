@@ -115,7 +115,7 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r:
                   page = r.read(4_000_000).decode("utf-8", "replace")
               candidates = sorted(set(re.findall(
-                  r'https?://[^\\"\'<> ]+?(?:\\.zip|\\.7z|\\.rar|\\.tar\\.md5)(?:\\?[^\\"\'<> ]*)?',
+                  r'https?://[^\\"\'<> ]+?(?:[.]zip|[.]7z|[.]rar|[.]tar[.]md5)(?:[?][^\\"\'<> ]*)?',
                   page, re.I)))
               lines.append(f"- SamFW page reachable: yes ({len(page)} bytes read)")
               lines.append(f"- Direct archive URLs detected in page HTML: {len(candidates)}")
