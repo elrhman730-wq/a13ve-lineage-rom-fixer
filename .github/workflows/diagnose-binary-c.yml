@@ -2,14 +2,13 @@ name: Diagnose LineageOS for A13VE Binary C
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - ".github/workflows/diagnose-binary-c.yml"
   workflow_dispatch:
     inputs:
       firmware_download_url:
-        description: "Optional direct SamFW firmware archive URL (not the SamFW page URL)"
+        description: "Optional direct firmware archive URL; defaults to SamDB's A137F Binary 12 download route"
         required: false
         type: string
       super_size_bytes:
@@ -28,12 +27,12 @@ concurrency:
 jobs:
   diagnose:
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - name: Prepare tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full python3
+          sudo apt-get install -y p7zip-full python3 lz4 android-sdk-libsparse-utils
           mkdir -p work reports
 
       - name: Download and verify LineageOS release
@@ -45,117 +44,131 @@ jobs:
           curl -fL --retry 3 --retry-delay 5 "$ROM_URL" -o work/lineage.zip
           echo "$EXPECTED_SHA256  work/lineage.zip" | sha256sum -c -
 
-      - name: Inspect ROM package
+      - name: Download and inspect official Binary C firmware
+        env:
+          FIRMWARE_URL: ${{ inputs.firmware_download_url || 'https://samdb.org/go/firmware/SM-A137F/A137FXXSCEZB1' }}
+          EXPECTED_SHA256: 40261ac791b0b5efedb018b9d5b0201e08a655701edd1f8874c9ce5c853c5496
+        run: |
+          set +e
+          echo "Firmware source: $FIRMWARE_URL"
+          curl -fL --retry 2 --retry-delay 8 --connect-timeout 30 --max-time 900 -D work/firmware-headers.txt "$FIRMWARE_URL" -o work/firmware.download
+          rc=$?
+          echo "curl exit: $rc"
+          if [ "$rc" -ne 0 ] || [ ! -s work/firmware.download ]; then
+            echo "Firmware download did not complete." | tee reports/firmware-status.txt
+            cat work/firmware-headers.txt 2>/dev/null | tail -n 30 >> reports/firmware-status.txt
+            exit 0
+          fi
+          python3 - <<'PY'
+          import hashlib, zipfile
+          from pathlib import Path
+          p=Path("work/firmware.download")
+          h=hashlib.sha256()
+          with p.open("rb") as f:
+              for b in iter(lambda:f.read(8*1024*1024),b""): h.update(b)
+          digest=h.hexdigest()
+          print("Downloaded bytes:",p.stat().st_size)
+          print("SHA256:",digest)
+          print("ZIP archive:",zipfile.is_zipfile(p))
+          expected="40261ac791b0b5efedb018b9d5b0201e08a655701edd1f8874c9ce5c853c5496"
+          if digest == expected:
+              print("Official package SHA256 verified.")
+          else:
+              print("WARNING: downloaded file hash does not match SamFOTA's published package hash.")
+          if not zipfile.is_zipfile(p):
+              print("Not a ZIP archive; likely an interstitial/HTML response. First bytes:",p.open("rb").read(160))
+              raise SystemExit(0)
+          with zipfile.ZipFile(p) as z:
+              names=z.namelist()
+              print("Outer archive entries:",len(names))
+              for n in names:
+                  if any(x in n.upper() for x in ("AP_A137F","BL_A137F","CSC_OJM","CP_A137F")):
+                      print(n, z.getinfo(n).file_size)
+              aps=[n for n in names if n.upper().startswith("AP_A137F") and n.lower().endswith(".zip")]
+              if aps:
+                  chosen=aps[0]
+                  print("Extracting AP package:",chosen)
+                  with z.open(chosen) as src, open("work/AP_firmware.zip","wb") as dst:
+                      while True:
+                          b=src.read(8*1024*1024)
+                          if not b: break
+                          dst.write(b)
+                  with zipfile.ZipFile("work/AP_firmware.zip") as ap:
+                      print("AP archive entries:",len(ap.namelist()))
+                      for n in ap.namelist():
+                          if any(x in n.lower() for x in ("boot.img","vendor_boot","vbmeta","dtbo","super.img","recovery.img")):
+                              print("AP:",n,ap.getinfo(n).file_size)
+                      candidates=[n for n in ap.namelist() if n.lower().endswith((".tar.md5",".tar"))]
+                      if candidates:
+                          n=candidates[0]
+                          with ap.open(n) as src, open("work/AP.tar.md5","wb") as dst:
+                              while True:
+                                  b=src.read(8*1024*1024)
+                                  if not b: break
+                                  dst.write(b)
+                          import tarfile
+                          with tarfile.open("work/AP.tar.md5","r:*") as t:
+                              print("AP tar members:")
+                              for m in t.getmembers():
+                                  if any(x in m.name.lower() for x in ("boot.img","vendor_boot","vbmeta","dtbo","super.img","recovery.img")):
+                                      print(m.name,m.size)
+                              for m in t.getmembers():
+                                  if any(x in m.name.lower() for x in ("super.img.lz4","boot.img.lz4","vendor_boot.img.lz4","vbmeta.img.lz4","dtbo.img.lz4")):
+                                      if m.size < 7_000_000_000:
+                                          t.extract(m, path="work/ap-extracted", filter="data")
+          PY
+          echo "Firmware acquisition and AP inspection step completed." | tee reports/firmware-status.txt
+
+      - name: Inspect ROM and create report
         env:
           SUPER_SIZE: ${{ inputs.super_size_bytes || '6417285120' }}
-          SAMFW_PAGE: https://www.samfw.com/firmware/SM-A137F/EGY/A137FXXSCEZB1
-          FIRMWARE_URL: ${{ inputs.firmware_download_url || '' }}
+          FIRMWARE_URL: ${{ inputs.firmware_download_url || 'https://samdb.org/go/firmware/SM-A137F/A137FXXSCEZB1' }}
         run: |
           python3 - <<'PY'
-          import os, re, json, zipfile, hashlib, urllib.request
+          import os, re, zipfile, hashlib
           from pathlib import Path
-
-          rom = Path("work/lineage.zip")
-          out = Path("reports/diagnostic-report.md")
-          super_size = os.environ.get("SUPER_SIZE", "6417285120")
-          samfw = os.environ["SAMFW_PAGE"]
-          fw_url = os.environ.get("FIRMWARE_URL", "").strip()
-
-          def stream_sha256(path):
-              h = hashlib.sha256()
-              with path.open("rb") as f:
-                  for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
-                      h.update(chunk)
+          rom=Path("work/lineage.zip")
+          out=Path("reports/diagnostic-report.md")
+          def sha(p):
+              h=hashlib.sha256()
+              with p.open("rb") as f:
+                  for b in iter(lambda:f.read(8*1024*1024),b""): h.update(b)
               return h.hexdigest()
-
-          lines = [
-              "# A13VE LineageOS / Binary C diagnostic",
-              "",
-              "## Target firmware",
-              "- Device: Samsung Galaxy A13 SM-A137F (a13ve)",
-              "- Region: EGY",
-              "- PDA: A137FXXSCEZB1",
-              "- Binary: C (SW REV 12)",
-              f"- Device Super size: {super_size} bytes",
-              f"- SamFW reference: {samfw}",
-              "",
-              "## ROM integrity",
-              f"- File size: {rom.stat().st_size} bytes",
-              f"- SHA256: {stream_sha256(rom)}",
-              "",
-              "## ROM ZIP contents",
+          lines=[
+            "# A13VE LineageOS / Binary C diagnostic","",
+            "## Target stock firmware",
+            "- Model: SM-A137F / a13ve","- Region: EGY",
+            "- AP/PDA: A137FXXSCEZB1","- CSC: A137FOJMCEZB1",
+            "- CP: A137FXXSCEZB1","- Binary: C / SW REV 12",
+            "- Published firmware SHA256: 40261ac791b0b5efedb018b9d5b0201e08a655701edd1f8874c9ce5c853c5496",
+            f"- Device Super size: {os.environ['SUPER_SIZE']} bytes",
+            f"- Firmware source attempted: {os.environ['FIRMWARE_URL']}","",
+            "## Firmware download result"
           ]
-
+          status=Path("reports/firmware-status.txt")
+          lines += status.read_text(errors="replace").splitlines() if status.exists() else ["- No firmware status file."]
+          lines += ["","## ROM integrity",f"- File size: {rom.stat().st_size} bytes",f"- SHA256: {sha(rom)}","","## ROM ZIP inspection"]
           try:
               with zipfile.ZipFile(rom) as z:
-                  names = z.namelist()
+                  names=z.namelist()
                   lines.append(f"- ZIP entries: {len(names)}")
-                  interesting = [n for n in names if any(k in n.lower() for k in (
-                      "dynamic_partitions_op_list", "metadata", "payload.bin",
-                      "super_empty", "super.img", "boot.img", "vendor_boot",
-                      "vbmeta", "dtbo", "recovery", "fstab", "updater-script"
-                  ))]
-                  for n in interesting[:250]:
-                      info = z.getinfo(n)
-                      lines.append(f"- `{n}` ({info.file_size} bytes)")
-                  op = [n for n in names if n.endswith("dynamic_partitions_op_list")]
-                  if op:
-                      lines += ["", "## dynamic_partitions_op_list", "```"]
-                      data = z.read(op[0]).decode("utf-8", "replace")
-                      lines.append(data[:30000])
-                      lines.append("```")
-                  else:
-                      lines += ["", "- No dynamic_partitions_op_list found at ZIP root or nested paths."]
-                  meta = [n for n in names if n.endswith("metadata") and "META-INF/com/android/" in n]
-                  if meta:
-                      lines += ["", "## OTA metadata", "```"]
-                      lines.append(z.read(meta[0]).decode("utf-8", "replace")[:12000])
-                      lines.append("```")
-          except Exception as e:
-              lines += [f"- ZIP inspection error: {e}"]
-
-          lines += ["", "## SamFW firmware access"]
-          try:
-              req = urllib.request.Request(samfw, headers={"User-Agent":"Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  page = r.read(4_000_000).decode("utf-8", "replace")
-              candidates = sorted(set(re.findall(
-                  r'https?://[^\\"\'<> ]+?(?:[.]zip|[.]7z|[.]rar|[.]tar[.]md5)(?:[?][^\\"\'<> ]*)?',
-                  page, re.I)))
-              lines.append(f"- SamFW page reachable: yes ({len(page)} bytes read)")
-              lines.append(f"- Direct archive URLs detected in page HTML: {len(candidates)}")
-              for u in candidates[:15]:
-                  lines.append(f"- Candidate: {u}")
-          except Exception as e:
-              lines.append(f"- SamFW page fetch failed from runner: {type(e).__name__}: {e}")
-              candidates = []
-
-          if fw_url:
-              lines += ["", f"- Direct firmware URL supplied: {fw_url}"]
-              lines.append("- This diagnostic run records the URL only; it does not flash or modify firmware.")
-          elif not candidates:
-              lines += [
-                  "",
-                  "**Manual input needed:** SamFW's page URL is not necessarily a direct archive URL.",
-                  "Open the SamFW page, select the AP firmware download, and rerun this workflow with its direct download URL in the firmware_download_url input.",
-                  "No guessed download endpoint is used."
-              ]
-
-          lines += [
-              "",
-              "## Safety / scope",
-              "- This workflow is diagnostic only. It does not modify, sign, or publish a flashable ROM.",
-              "- Binary-C bootloader compatibility cannot be certified from ZIP metadata alone.",
-              "- TEE/vendor, kernel/DTB, fstab, SELinux, touch, Wi-Fi, flashlight and dynamic-partition behavior still require targeted inspection and device testing.",
-          ]
-          out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-          print(out.read_text(encoding="utf-8"))
+                  interesting=[n for n in names if any(k in n.lower() for k in ("dynamic_partitions_op_list","metadata","payload.bin","super.img","boot.img","vendor_boot","vbmeta","dtbo","recovery","fstab"))]
+                  for n in interesting[:250]: lines.append(f"- `{n}` ({z.getinfo(n).file_size} bytes)")
+                  for n in names:
+                      if n.endswith("dynamic_partitions_op_list"):
+                          lines += ["","### dynamic_partitions_op_list","```",z.read(n).decode("utf-8","replace")[:30000],"```"]
+                      if n.endswith("metadata") and "META-INF/com/android/" in n:
+                          lines += ["","### OTA metadata","```",z.read(n).decode("utf-8","replace")[:12000],"```"]
+          except Exception as e: lines.append(f"- ZIP inspection error: {e}")
+          lines += ["","## Safety","- Diagnostic only; no flashing, repacking, or ROM modification was performed.","- Compatibility is not certified until the stock partition metadata and ROM target metadata are directly compared."]
+          out.write_text("\n".join(lines)+"\n")
+          print(out.read_text())
           PY
 
       - name: Upload diagnostic report
         uses: actions/upload-artifact@v4
         with:
           name: a13ve-binary-c-diagnostic
-          path: reports/diagnostic-report.md
+          path: reports/
           if-no-files-found: error
           retention-days: 14
