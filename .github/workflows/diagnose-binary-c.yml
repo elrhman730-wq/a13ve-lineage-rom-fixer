@@ -1,0 +1,149 @@
+name: Diagnose LineageOS for A13VE Binary C
+
+on:
+  workflow_dispatch:
+    inputs:
+      firmware_download_url:
+        description: "Optional direct SamFW firmware archive URL (not the SamFW page URL)"
+        required: false
+        type: string
+      super_size_bytes:
+        description: "Device Super partition size in bytes"
+        required: true
+        default: "6417285120"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a13ve-binary-c-diagnose
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Prepare tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full python3
+          mkdir -p work reports
+
+      - name: Download and verify LineageOS release
+        env:
+          ROM_URL: https://github.com/elrhman730-wq/a13ve-lineage-rom-fixer/releases/download/lineage/lineage-21.0-20261203-UNOFFICIAL-a13ve.zip
+          EXPECTED_SHA256: d10070219e88afc119cf243d5d8b8a1b2ae78126ee58b73701dce58aeb71df34
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 "$ROM_URL" -o work/lineage.zip
+          echo "$EXPECTED_SHA256  work/lineage.zip" | sha256sum -c -
+
+      - name: Inspect ROM package
+        env:
+          SUPER_SIZE: ${{ inputs.super_size_bytes }}
+          SAMFW_PAGE: https://www.samfw.com/firmware/SM-A137F/EGY/A137FXXSCEZB1
+          FIRMWARE_URL: ${{ inputs.firmware_download_url }}
+        run: |
+          python3 - <<'PY'
+          import os, re, json, zipfile, hashlib, urllib.request
+          from pathlib import Path
+
+          rom = Path("work/lineage.zip")
+          out = Path("reports/diagnostic-report.md")
+          super_size = os.environ.get("SUPER_SIZE", "6417285120")
+          samfw = os.environ["SAMFW_PAGE"]
+          fw_url = os.environ.get("FIRMWARE_URL", "").strip()
+
+          lines = [
+              "# A13VE LineageOS / Binary C diagnostic",
+              "",
+              "## Target firmware",
+              "- Device: Samsung Galaxy A13 SM-A137F (a13ve)",
+              "- Region: EGY",
+              "- PDA: A137FXXSCEZB1",
+              "- Binary: C (SW REV 12)",
+              f"- Device Super size: {super_size} bytes",
+              f"- SamFW reference: {samfw}",
+              "",
+              "## ROM integrity",
+              f"- File size: {rom.stat().st_size} bytes",
+              f"- SHA256: {hashlib.sha256(rom.read_bytes()).hexdigest()}",
+              "",
+              "## ROM ZIP contents",
+          ]
+
+          try:
+              with zipfile.ZipFile(rom) as z:
+                  names = z.namelist()
+                  lines.append(f"- ZIP entries: {len(names)}")
+                  interesting = [n for n in names if any(k in n.lower() for k in (
+                      "dynamic_partitions_op_list", "metadata", "payload.bin",
+                      "super_empty", "super.img", "boot.img", "vendor_boot",
+                      "vbmeta", "dtbo", "recovery", "fstab", "updater-script"
+                  ))]
+                  for n in interesting[:250]:
+                      info = z.getinfo(n)
+                      lines.append(f"- `{n}` ({info.file_size} bytes)")
+                  op = [n for n in names if n.endswith("dynamic_partitions_op_list")]
+                  if op:
+                      lines += ["", "## dynamic_partitions_op_list", "```"]
+                      data = z.read(op[0]).decode("utf-8", "replace")
+                      lines.append(data[:30000])
+                      lines.append("```")
+                  else:
+                      lines += ["", "- No dynamic_partitions_op_list found at ZIP root or nested paths."]
+                  meta = [n for n in names if n.endswith("metadata") and "META-INF/com/android/" in n]
+                  if meta:
+                      lines += ["", "## OTA metadata", "```"]
+                      lines.append(z.read(meta[0]).decode("utf-8", "replace")[:12000])
+                      lines.append("```")
+          except Exception as e:
+              lines += [f"- ZIP inspection error: {e}"]
+
+          lines += ["", "## SamFW firmware access"]
+          try:
+              req = urllib.request.Request(samfw, headers={"User-Agent":"Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  page = r.read(4_000_000).decode("utf-8", "replace")
+              candidates = sorted(set(re.findall(
+                  r'https?://[^\\"\'<> ]+?(?:\\.zip|\\.7z|\\.rar|\\.tar\\.md5)(?:\\?[^\\"\'<> ]*)?',
+                  page, re.I)))
+              lines.append(f"- SamFW page reachable: yes ({len(page)} bytes read)")
+              lines.append(f"- Direct archive URLs detected in page HTML: {len(candidates)}")
+              for u in candidates[:15]:
+                  lines.append(f"- Candidate: {u}")
+          except Exception as e:
+              lines.append(f"- SamFW page fetch failed from runner: {type(e).__name__}: {e}")
+              candidates = []
+
+          if fw_url:
+              lines += ["", f"- Direct firmware URL supplied: {fw_url}"]
+              lines.append("- This diagnostic run records the URL only; it does not flash or modify firmware.")
+          elif not candidates:
+              lines += [
+                  "",
+                  "**Manual input needed:** SamFW's page URL is not necessarily a direct archive URL.",
+                  "Open the SamFW page, select the AP firmware download, and rerun this workflow with its direct download URL in the firmware_download_url input.",
+                  "No guessed download endpoint is used."
+              ]
+
+          lines += [
+              "",
+              "## Safety / scope",
+              "- This workflow is diagnostic only. It does not modify, sign, or publish a flashable ROM.",
+              "- Binary-C bootloader compatibility cannot be certified from ZIP metadata alone.",
+              "- TEE/vendor, kernel/DTB, fstab, SELinux, touch, Wi-Fi, flashlight and dynamic-partition behavior still require targeted inspection and device testing.",
+          ]
+          out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload diagnostic report
+        uses: actions/upload-artifact@v4
+        with:
+          name: a13ve-binary-c-diagnostic
+          path: reports/diagnostic-report.md
+          if-no-files-found: error
+          retention-days: 14
