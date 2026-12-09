@@ -56,6 +56,13 @@ jobs:
           samfw = os.environ["SAMFW_PAGE"]
           fw_url = os.environ.get("FIRMWARE_URL", "").strip()
 
+          def stream_sha256(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
           lines = [
               "# A13VE LineageOS / Binary C diagnostic",
               "",
@@ -69,7 +76,7 @@ jobs:
               "",
               "## ROM integrity",
               f"- File size: {rom.stat().st_size} bytes",
-              f"- SHA256: {hashlib.sha256(rom.read_bytes()).hexdigest()}",
+              f"- SHA256: {stream_sha256(rom)}",
               "",
               "## ROM ZIP contents",
           ]
